@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import time
@@ -8,16 +9,24 @@ import warnings
 import argparse
 from tqdm import tqdm
 from torch.utils.data import DataLoader
-import cv2
 import numpy as np
+try:
+    import cv2
+except Exception:
+    cv2 = None
 
-sys.path.append(os.path.abspath('../'))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.dirname(_HERE), _HERE]      # repo root, then partseg/
 from shapenet import ShapeNetPart
 from libs.lib_o3d import batch_geo_feature
+from partmodel import post_search
 from partmodel.post_search import search_prompt, search_vweight
 from rendering.prejection import RealisticProjection
 from partseg.partclip import clip
-from libs.lib_vis import get_colored_image_pca_sep
+try:
+    from libs.lib_vis import get_colored_image_pca_sep
+except Exception:
+    get_colored_image_pca_sep = None
 
 warnings.filterwarnings("ignore")
 
@@ -77,13 +86,6 @@ class Extractor(torch.nn.Module):
 
 
 def extract_feature_maps(model_name, data_path, class_choice, device):
-    model, _ = clip.load(model_name, device=device)
-    model.to(device)
-
-    segmentor = Extractor(model)
-    segmentor = segmentor.to(device)
-    segmentor.eval()
-
     output_path = 'output/{}/'.format(model_name.replace('/', '_'))
     mode = 'test'
 
@@ -92,6 +94,13 @@ def extract_feature_maps(model_name, data_path, class_choice, device):
         os.makedirs(save_path)
     if os.path.exists(os.path.join(save_path, "{}_features.pt".format(mode))):
         return
+
+    model, _ = clip.load(model_name, device=device)
+    model.to(device)
+
+    segmentor = Extractor(model)
+    segmentor = segmentor.to(device)
+    segmentor.eval()
 
     print('\nStart to extract and save feature maps of class {}...'.format(class_choice))
     test_loader = DataLoader(ShapeNetPart(data_path, partition=mode, num_points=PC_NUM, class_choice=class_choice),
@@ -132,50 +141,55 @@ def extract_feature_maps(model_name, data_path, class_choice, device):
     torch.save(pointloc_store, os.path.join(save_path, "{}_pointloc.pt".format(mode)))
 
 
-def main(args, total=False):
+def main(args):
+    """Cache the multi-view CLIP features, then evaluate GeoZe.
+
+    Features are written once per category under `output/`. For SimpleGeoZe use `simple_geoze.py`.
+    """
     random.seed(0)
-    device = args.device
-    model_name = args.modelname
+    torch.manual_seed(0)
+    post_search.TOKEN_LAYOUT = args.layout
+    classes = list(cat2id) if args.classchoice == 'all' else args.classchoice.split(',')
+    img_size = (params[net]['resolution'], params[net]['resolution'])
 
-    data_path = args.datasetpath
-    only_evaluate = args.onlyevaluate
-    if not total:
-        class_choice = args.classchoice
-        # extract and save feature maps, labels, point locations
-        extract_feature_maps(model_name, data_path, class_choice, device)
+    results, t0 = {}, time.time()
+    for class_choice in classes:
+        extract_feature_maps(args.modelname, args.datasetpath, class_choice, args.device)
+        if args.extract_only:
+            continue
+        r = search_prompt(class_choice, args.modelname, only_evaluate=not args.search,
+                          img_size=img_size)
+        if args.search:                              # prompt search, then view-weight search
+            search_vweight(class_choice, args.modelname, r)
+            continue
+        results[class_choice] = r
+        print(f"  {class_choice:12s} n={r['n']:4d}  Acc {r['acc']:6.2f}  IoU {r['iou']:6.2f}  "
+              f"{r['ms']:7.2f} ms/shape", flush=True)
 
-        start_time = time.time()
-        # test or post search prompt and view weights
-        prompts = search_prompt(class_choice, model_name, only_evaluate=only_evaluate,
-                                img_size=(params[net]['resolution'], params[net]['resolution']))
-        end_time = time.time()
-        inference_time = end_time - start_time
-        print(f"Inference time: {inference_time * 1000:.2f} ms")
-        if not only_evaluate:
-            search_vweight(class_choice, model_name, prompts)
-    else:
-        classes = cat2id.keys()
-        for class_choice in classes:
-            # class_choice = args.classchoice
-            # extract and save feature maps, labels, point locations
-            extract_feature_maps(model_name, data_path, class_choice, device)
-            start_time = time.time()
-            # test or post search prompt and view weights
-            prompts = search_prompt(class_choice, model_name, only_evaluate=only_evaluate,
-                                    img_size=(params[net]['resolution'], params[net]['resolution']))
-            end_time = time.time()
-            inference_time = end_time - start_time
-            print(f"Inference time: {inference_time * 1000:.2f} ms")
-            if not only_evaluate:
-                search_vweight(class_choice, model_name, prompts)
+    if not results:
+        return
+    cls = float(np.mean([r['iou'] for r in results.values()]))
+    inst = float(np.concatenate([r['shape_ious'] for r in results.values()]).mean() * 100)
+    print(f'\nRESULT geoze  class-mIoU={cls:.2f}  instance-mIoU={inst:.2f}  '
+          f"Acc={np.mean([r['acc'] for r in results.values()]):.2f}  "
+          f"{np.mean([r['ms'] for r in results.values()]):.2f} ms/shape  "
+          f'({len(results)} classes, {time.time() - t0:.0f}s)', flush=True)
+    if args.out:
+        os.makedirs(os.path.dirname(args.out) or '.', exist_ok=True)
+        json.dump({'class_miou': cls, 'instance_miou': inst, 'args': vars(args),
+                   'by_class': {c: r['iou'] for c, r in results.items()}},
+                  open(args.out, 'w'), indent=1)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--modelname', default='ViT-B/16')
-    parser.add_argument('--classchoice', default='table')
+    parser.add_argument('--classchoice', default='all', help='a category, a comma list, or all')
     parser.add_argument('--datasetpath', default='/data/disk1/data')
-    parser.add_argument('--onlyevaluate', default=True)
     parser.add_argument('--device', type=str, default='cuda:0')
-    args = parser.parse_args()
-    main(args, False)
+    parser.add_argument('--extract_only', action='store_true', help='cache features and stop')
+    parser.add_argument('--search', action='store_true', help='prompt + view-weight search')
+    parser.add_argument('--layout', default='repo', choices=['repo', 'tokens'],
+                        help="cached feature-map layout; see post_search.view_tokens")
+    parser.add_argument('--out', default='')
+    main(parser.parse_args())
